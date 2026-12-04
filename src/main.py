@@ -12,7 +12,7 @@
     자세한 내용은 README.md와 LICENSE(MIT)를 참조하십시오.
 
 계정 정보 취급
-    자동 로그인 이메일/비밀번호는 디스크나 로그에 절대 저장되지 않고, 해당 실행의
+    자동 로그인 비밀번호는 디스크나 로그에 절대 저장되지 않고(이메일은 '이메일 저장' 체크 시에만 saved_email.txt에 보관), 해당 실행의
     메모리에서만 사용된 뒤 입력란도 즉시 비워집니다. 다만 브라우저 로그인 세션은
     실행 중 browser_profiles 폴더에 저장되며 앱을 정상 종료할 때 삭제됩니다
     (강제 종료 시에는 남을 수 있음).
@@ -224,7 +224,7 @@ from playwright.async_api import async_playwright
 # 1.9.20       창 배치를 화면 해상도에서 역산하도록 변경(최대 5열). 이전에는 창 크기 1280x720과
 #              3열이 상수로 박혀 있어 2560x1440에서도 7번째 창부터 화면 밖으로 나갔다. 이제
 #              모든 창이 화면 안에 들어오고, 겹치더라도 앞쪽 200px은 항상 보인다.
-APP_VERSION = "1.9.20"
+APP_VERSION = "1.9.21"
 
 # 창별 자동 로그인 시도 간격의 기본값(초). v1.9.17부터 GUI에서 바꿀 수 있고, 이 값은
 # 입력이 비었거나 숫자가 아닐 때 되돌아가는 기준점으로만 쓰인다.
@@ -263,9 +263,18 @@ class EzDropsApp:
         # 자동 로그인 (선택 사항) — 저장되지 않고 이번 실행 동안만 메모리에서 사용됨
         login_frame = tk.Frame(root)
         login_frame.pack(pady=(10, 0))
-        tk.Label(login_frame, text="자동 로그인(선택, 저장 안 됨) 이메일:").grid(row=0, column=0, padx=(0, 4))
+        tk.Label(login_frame, text="자동 로그인(선택) 이메일:").grid(row=0, column=0, padx=(0, 4))
         self.login_email_entry = tk.Entry(login_frame, width=22)
         self.login_email_entry.grid(row=0, column=1, padx=(0, 10))
+        # 이메일 저장 체크박스 — 체크 시 이메일만 로컬 파일에 보관(비밀번호는 저장하지 않는다).
+        self.email_file_path = os.path.join(get_base_dir(), "saved_email.txt")
+        self.save_email_var = tk.BooleanVar(value=False)
+        saved = self.load_saved_email()
+        if saved:
+            self.login_email_entry.insert(0, saved)
+            self.save_email_var.set(True)
+        tk.Checkbutton(login_frame, text="이메일 저장", variable=self.save_email_var).grid(
+            row=1, column=1, sticky="w")
         tk.Label(login_frame, text="비밀번호:").grid(row=0, column=2, padx=(0, 4))
 
         # 비밀번호 입력칸 + 눈 모양 아이콘을 하나의 입력창처럼 보이게 테두리 있는 프레임으로 묶는다.
@@ -282,13 +291,13 @@ class EzDropsApp:
         # 창별 자동 로그인 간격 — 배틀넷 인증기 앱 승인처럼 폰을 직접 들어서 눌러야 하는 2FA는
         # 사람마다/상황마다 걸리는 시간이 달라서, 코드에 박아두지 않고 직접 조절하게 둔다.
         tk.Label(login_frame, text="창별 로그인 간격(초):").grid(
-            row=1, column=0, padx=(0, 4), pady=(8, 0), sticky="e")
+            row=2, column=0, padx=(0, 4), pady=(8, 0), sticky="e")
         self.login_stagger_var = tk.StringVar(value=str(DEFAULT_LOGIN_STAGGER_SECONDS))
         self.login_stagger_spin = tk.Spinbox(
             login_frame, from_=MIN_LOGIN_STAGGER_SECONDS, to=MAX_LOGIN_STAGGER_SECONDS,
             increment=1, width=6, justify="center", textvariable=self.login_stagger_var,
         )
-        self.login_stagger_spin.grid(row=1, column=1, sticky="w", pady=(8, 0))
+        self.login_stagger_spin.grid(row=2, column=1, sticky="w", pady=(8, 0))
         tk.Label(
             login_frame, text=f"기본 {DEFAULT_LOGIN_STAGGER_SECONDS}초 · 0이면 전부 동시",
             font=("Arial", 8), fg="#666666",
@@ -298,7 +307,7 @@ class EzDropsApp:
         self.dup_check_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             login_frame, text="이미 등록한 코드 확인", variable=self.dup_check_var,
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         # 설명은 login_frame 안에 넣으면 그리드 열이 문구 길이만큼 넓어져서 비밀번호 칸이
         # 창 밖으로 밀려난다(실측 확인) — 프레임 바깥의 독립된 줄로 뺀다.
@@ -388,12 +397,31 @@ class EzDropsApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
+    def load_saved_email(self):
+        try:
+            with open(self.email_file_path, encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def persist_email(self):
+        """체크 시 현재 이메일을 저장하고, 해제 시 저장 파일을 지운다."""
+        try:
+            if self.save_email_var.get() and self.login_email_entry.get().strip():
+                with open(self.email_file_path, "w", encoding="utf-8") as f:
+                    f.write(self.login_email_entry.get().strip())
+            elif os.path.exists(self.email_file_path):
+                os.remove(self.email_file_path)
+        except OSError:
+            pass  # 저장 실패가 실행 자체를 막으면 안 된다
+
     def on_close(self):
         """앱을 닫을 때 열려있는 브라우저를 전부 정리해서 크롬 프로세스가 백그라운드에 orphan으로
         남지 않게 하고, 저장된 로그인 세션(쿠키 등)도 지워서 다음 실행 땐 항상 새로 로그인하게
         한다."""
         # 확인 버튼 대기 중이었다면 그 대기도 함께 풀어서 백그라운드 작업이 계속 걸려있지 않게 함.
         self.abandon_trigger.set()
+        self.persist_email()
 
         loop = self.async_loop
         contexts = self.live_contexts
@@ -605,6 +633,7 @@ class EzDropsApp:
         # 자동 로그인 정보는 어디에도 저장하지 않고, 이번 실행에만 메모리로 전달한다.
         # 입력창은 바로 비워서 화면에도 남지 않게 한다.
         login_email = self.login_email_entry.get().strip()
+        self.persist_email()
         login_password = self.login_password_entry.get()
         self.login_password_entry.delete(0, tk.END)
         self.login_password_entry.config(show="*")  # 혹시 버튼을 누른 채로 시작했을 경우 대비
