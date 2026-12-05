@@ -14,8 +14,8 @@
 계정 정보 취급
     자동 로그인 비밀번호는 디스크나 로그에 절대 저장되지 않고(이메일은 '이메일 저장' 체크 시에만 saved_email.txt에 보관), 해당 실행의
     메모리에서만 사용된 뒤 입력란도 즉시 비워집니다. 다만 브라우저 로그인 세션은
-    실행 중 browser_profiles 폴더에 저장되며 앱을 정상 종료할 때 삭제됩니다
-    (강제 종료 시에는 남을 수 있음).
+    실행 중 %LOCALAPPDATA%/EzDrops/browser_profiles 폴더에 저장되며 앱을 정상 종료할 때
+    삭제됩니다. 강제 종료로 남았다면 다음 실행을 시작할 때 지웁니다.
 
     리딤 코드는 v1.9.18부터 로그(run_log.txt 및 화면 로그)에 부분 마스킹되어 남습니다.
     v1.9.19부터는 코드 전체를 담던 results.csv를 없애고, 중복 등록 확인용 기록
@@ -30,8 +30,8 @@ import sys
 
 def get_base_dir():
     """실행 파일 위치 또는 스크립트 위치를 반환.
-    run_log.txt, browser_profiles처럼 '쓰기'가 필요한 것들의 기준 경로 — 반드시 exe 옆이어야
-    사용자가 로그를 바로 찾을 수 있다."""
+    run_log.txt처럼 '쓰기'가 필요한 것들의 기준 경로 — 반드시 exe 옆이어야 사용자가 로그를 바로
+    찾을 수 있다. (로그인 세션이 담기는 browser_profiles는 get_profiles_dir()를 쓴다.)"""
     if getattr(sys, 'frozen', False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
@@ -45,6 +45,30 @@ def get_resource_dir():
     if getattr(sys, 'frozen', False):
         return getattr(sys, '_MEIPASS', os.path.dirname(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_profiles_dir():
+    """로그인 세션(쿠키)이 담기는 브라우저 프로필의 위치.
+    exe 옆에 두면 압축을 푼 폴더가 클라우드 동기화 폴더일 때 세션이 같이 올라갈 수 있어서,
+    사용자별 로컬 데이터 폴더(%LOCALAPPDATA%\\EzDrops)로 분리한다."""
+    root = os.environ.get("LOCALAPPDATA")
+    base = os.path.join(root, "EzDrops") if root else get_base_dir()
+    return os.path.join(base, "browser_profiles")
+
+
+def purge_stale_profiles():
+    """이전 실행이 강제 종료/크래시로 남긴 로그인 프로필을 시작할 때 지운다.
+    (구버전이 exe 옆에 만들던 폴더도 함께.) 잠긴 파일이 있으면 조용히 넘어간다."""
+    for path in (get_profiles_dir(), os.path.join(get_base_dir(), "browser_profiles")):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def is_battle_host(url):
+    """자동 로그인 정보를 채워도 되는 주소인지 확인한다. 리다이렉트로 엉뚱한 도메인에
+    떨어졌을 때 이메일/비밀번호가 그곳에 입력되는 것을 막는다."""
+    from urllib.parse import urlparse
+    host = (urlparse(url).hostname or "").lower()
+    return host == "battle.net" or host.endswith(".battle.net")
 
 
 def mask_code(code, keep=4):
@@ -163,6 +187,36 @@ def compute_window_layout(count, screen_w, screen_h):
     return win_w, win_h, positions
 
 
+# next_batch_queue에 코드 목록 대신 이 값을 넣으면, 열려있는 창들의 로그인 상태만 확인한다.
+CHECK_SESSIONS = "__CHECK_SESSIONS__"
+BROWSER_CHOICE_FILENAME = "browser_choice.txt"
+
+# (표시 이름, 실행 파일 상대 경로). Playwright로 제어할 수 있는 크로미움 계열만 넣는다.
+# 파이어폭스/사파리는 자동화 프로토콜이 달라 지원하지 않는다.
+_BROWSER_CANDIDATES = [
+    ("Google Chrome", r"Google\Chrome\Application\chrome.exe"),
+    ("Microsoft Edge", r"Microsoft\Edge\Application\msedge.exe"),
+    ("Brave", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ("네이버 웨일", r"Naver\Naver Whale\Application\whale.exe"),
+    ("Vivaldi", r"Vivaldi\Application\vivaldi.exe"),
+    ("Opera", r"Programs\Opera\opera.exe"),
+]
+
+
+def detect_browsers():
+    """이 PC에 설치된 크로미움 계열 브라우저를 [(표시 이름, 실행 파일 경로)]로 돌려준다.
+    설치 위치가 사용자/시스템 단위로 갈려서 흔한 폴더 몇 곳을 모두 훑는다."""
+    roots = [os.environ.get(k) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
+    found = []
+    for label, rel in _BROWSER_CANDIDATES:
+        for root in filter(None, roots):
+            path = os.path.join(root, rel)
+            if os.path.isfile(path):
+                found.append((label, path))
+                break
+    return found
+
+
 def scrub_codes(text, codes):
     """예외 메시지처럼 우리가 만들지 않은 문자열에서 리딤 코드를 찾아 마스킹으로 바꾼다.
 
@@ -183,7 +237,7 @@ if os.path.isdir(_bundled_browsers):
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = _bundled_browsers
 
 import tkinter as tk
-from tkinter import scrolledtext, messagebox
+from tkinter import scrolledtext, messagebox, filedialog, ttk
 import threading
 import asyncio
 import queue
@@ -224,7 +278,10 @@ from playwright.async_api import async_playwright
 # 1.9.20       창 배치를 화면 해상도에서 역산하도록 변경(최대 5열). 이전에는 창 크기 1280x720과
 #              3열이 상수로 박혀 있어 2560x1440에서도 7번째 창부터 화면 밖으로 나갔다. 이제
 #              모든 창이 화면 안에 들어오고, 겹치더라도 앞쪽 200px은 항상 보인다.
-APP_VERSION = "1.9.21"
+# 1.9.22       브라우저 선택(설치된 크로미움 계열 자동 탐지/직접 지정), 열려있는 창 로그인 풀림 사전
+#              확인, 로그인 프로필을 %LOCALAPPDATA%로 옮기고 시작 시 잔여 프로필 삭제, 최종 확인
+#              버튼 선택 정밀화, 자동 로그인 전 도메인 확인.
+APP_VERSION = "1.9.22"
 
 # 창별 자동 로그인 시도 간격의 기본값(초). v1.9.17부터 GUI에서 바꿀 수 있고, 이 값은
 # 입력이 비었거나 숫자가 아닐 때 되돌아가는 기준점으로만 쓰인다.
@@ -237,7 +294,10 @@ class EzDropsApp:
     def __init__(self, root):
         self.root = root
         self.root.title(f"EzDrops v{APP_VERSION}")
-        self.root.geometry("600x820")
+        self.root.geometry("600x900")
+        self.active_browser_path = ""  # launch()에서 GUI 선택값으로 채운다
+        # 강제 종료로 남은 이전 로그인 세션이 있으면 시작할 때 지운다(README의 "항상 새로 로그인"과 일치).
+        purge_stale_profiles()
         self.log_file_path = os.path.join(get_base_dir(), "run_log.txt")
         self.registry_path = os.path.join(get_base_dir(), REGISTRY_FILENAME)
         # 화면 크기는 Tk 메인스레드에서만 안전하게 읽을 수 있어서 시작 시점에 한 번 받아둔다.
@@ -316,6 +376,33 @@ class EzDropsApp:
             font=("Arial", 8), fg="#666666",
         ).pack(pady=(2, 0))
 
+        # 사용할 브라우저 선택 — 설치된 것을 자동으로 찾고, 목록에 없으면 직접 지정한다.
+        self.browser_choice_path = os.path.join(get_base_dir(), BROWSER_CHOICE_FILENAME)
+        self.browser_map = {}  # 표시 이름 -> 실행 파일 경로
+        for label, path in detect_browsers():
+            self.browser_map[label] = path
+        saved_browser = self.load_saved_browser()
+        if saved_browser and saved_browser not in self.browser_map.values():
+            self.browser_map[f"직접 지정: {os.path.basename(saved_browser)}"] = saved_browser
+        browser_frame = tk.Frame(root)
+        browser_frame.pack(pady=(8, 0))
+        tk.Label(browser_frame, text="사용할 브라우저:").pack(side=tk.LEFT, padx=(0, 4))
+        self.browser_var = tk.StringVar()
+        self.browser_combo = ttk.Combobox(
+            browser_frame, textvariable=self.browser_var, state="readonly", width=34,
+            values=list(self.browser_map),
+        )
+        self.browser_combo.pack(side=tk.LEFT)
+        tk.Button(browser_frame, text="직접 찾기...", command=self.pick_browser_file).pack(
+            side=tk.LEFT, padx=(4, 0))
+        for label, path in self.browser_map.items():
+            if path == saved_browser:
+                self.browser_var.set(label)
+        if not self.browser_var.get() and self.browser_map:
+            self.browser_combo.current(0)
+        if not self.browser_map:
+            self.browser_var.set("(설치된 브라우저를 못 찾음 — 직접 찾기)")
+
         tk.Label(root, text="등록할 드롭스 코드를 한 줄에 하나씩 입력하세요 (중복/공백은 자동 정리):", font=("Arial", 10, "bold")).pack(pady=10)
 
         self.code_text = scrolledtext.ScrolledText(root, width=75, height=12)
@@ -363,7 +450,13 @@ class EzDropsApp:
             width=30, height=2,
             bg="#7a1414", fg="white", font=("Arial", 11, "bold")
         )
-        self.reregister_btn.pack(pady=(0, 10))
+        self.reregister_btn.pack(pady=(0, 6))
+
+        # 코드를 넣기 전에 열려있는 창들의 로그인이 아직 살아있는지 먼저 확인한다.
+        tk.Button(
+            root, text="열려있는 창 로그인 상태 확인",
+            command=self.check_login_state, width=30,
+        ).pack(pady=(0, 10))
 
         # 한 배치 작업이 끝난 뒤에도 브라우저를 닫지 않고 대기 중이면 True — 이 상태에서
         # "시작"을 다시 누르면 새 브라우저를 띄우는 대신 열려있는 창들에 새 코드를 넣는다.
@@ -396,6 +489,47 @@ class EzDropsApp:
         tk.Label(root, text=f"v{APP_VERSION}", font=("Arial", 8), fg="#999999").pack(side=tk.RIGHT, padx=10, pady=(0, 6))
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def check_login_state(self):
+        """배치가 끝난 뒤 열어둔 창들의 로그인이 풀렸는지 서버에 물어본다."""
+        if not self.session_active:
+            messagebox.showinfo(
+                "확인할 창 없음",
+                "열려있는 등록 창이 없습니다.\n등록을 한 번 마친 뒤 창이 열려있을 때 사용할 수 있습니다.",
+            )
+            return
+        self.log("[알림] 열려있는 창의 로그인 상태를 확인합니다...")
+        self.next_batch_queue.put(CHECK_SESSIONS)
+
+    def load_saved_browser(self):
+        """마지막에 고른 브라우저 경로. 파일이 없거나 실행 파일이 사라졌으면 빈 문자열."""
+        try:
+            with open(self.browser_choice_path, encoding="utf-8") as f:
+                path = f.read().strip()
+        except OSError:
+            return ""
+        return path if os.path.isfile(path) else ""
+
+    def persist_browser(self, path):
+        """고른 브라우저의 경로만 저장한다(개인정보 아님). 실패해도 실행을 막지 않는다."""
+        try:
+            with open(self.browser_choice_path, "w", encoding="utf-8") as f:
+                f.write(path)
+        except OSError:
+            pass
+
+    def pick_browser_file(self):
+        """목록에 없는 크로미움 계열 브라우저의 exe를 직접 고른다."""
+        path = filedialog.askopenfilename(
+            title="브라우저 실행 파일 선택 (크롬/엣지 등 크로미움 계열)",
+            filetypes=[("실행 파일", "*.exe")],
+        )
+        if not path:
+            return
+        label = f"직접 지정: {os.path.basename(path)}"
+        self.browser_map[label] = path
+        self.browser_combo.config(values=list(self.browser_map))
+        self.browser_var.set(label)
 
     def load_saved_email(self):
         try:
@@ -441,9 +575,7 @@ class EzDropsApp:
             worker.join(timeout=5)
 
         try:
-            profiles_dir = os.path.join(get_base_dir(), "browser_profiles")
-            if os.path.isdir(profiles_dir):
-                shutil.rmtree(profiles_dir, ignore_errors=True)
+            purge_stale_profiles()
         except Exception:
             pass
         self.root.destroy()
@@ -615,6 +747,18 @@ class EzDropsApp:
             self.next_batch_queue.put(codes)
             return
 
+        browser_path = self.browser_map.get(self.browser_var.get(), "")
+        if not browser_path or not os.path.isfile(browser_path):
+            messagebox.showwarning(
+                "브라우저 없음",
+                "사용할 브라우저를 찾지 못했습니다.\n'직접 찾기...'로 크롬/엣지 등 "
+                "크로미움 계열 브라우저의 실행 파일(.exe)을 지정해주세요.",
+            )
+            return
+        # 열려있는 창을 재사용하는 배치에서는 위에서 이미 return 했으므로, 새로 띄울 때만 반영된다.
+        self.active_browser_path = browser_path
+        self.persist_browser(browser_path)
+
         self.start_btn.config(state=tk.DISABLED)
         self.reregister_btn.config(state=tk.DISABLED)
         self.confirm_now_btn.config(state=tk.DISABLED)
@@ -692,7 +836,6 @@ class EzDropsApp:
     async def async_playwright_logic(self, codes, login_email="", login_password="",
                                      login_stagger=DEFAULT_LOGIN_STAGGER_SECONDS):
         """실제 Playwright 제어 로직 (비동기)"""
-        base_dir = get_base_dir()
         redeem_url = "https://kr.checkout.battle.net/shop/ko/checkout/key-claim"
         
         self.log("[알림] 브라우저 세션을 불러옵니다...")
@@ -731,10 +874,10 @@ class EzDropsApp:
                             # 프로필들은 기능상 분리되어야 하지만(리디렉션 버그 방지), 실행
                             # 폴더에 여러 개가 흩어져 지저분해 보이지 않도록 상위 폴더 하나로
                             # 모아둔다.
-                            user_data_dir=os.path.join(base_dir, "browser_profiles", f"slot_{i + 1}"),
-                            # 번들 크로미움(약 430MB) 대신 PC에 이미 설치된 구글 크롬을 그대로
-                            # 사용 — exe 용량을 크게 줄임. 대상 PC에 크롬이 설치돼 있어야 함.
-                            channel="chrome",
+                            user_data_dir=os.path.join(get_profiles_dir(), f"slot_{i + 1}"),
+                            # 번들 크로미움(약 430MB) 대신 PC에 이미 설치된 브라우저를 그대로
+                            # 사용 — exe 용량을 크게 줄임. GUI에서 고른 크로미움 계열 exe를 쓴다.
+                            executable_path=self.active_browser_path,
                             headless=False,
                             viewport={"width": win_w, "height": win_h},
                             args=[
@@ -793,6 +936,9 @@ class EzDropsApp:
                     if not login_email or not login_password:
                         return
                     await asyncio.sleep(idx * login_stagger_seconds)
+                    if not is_battle_host(page.url):
+                        self.log(f" -> 창 {idx+1}: 배틀넷 주소가 아니어서 자동 로그인을 건너뜁니다 — 직접 확인해주세요.")
+                        return
                     try:
                         email_selector = "input[type='email'], input[name='accountName'], input#accountName"
                         await page.locator(email_selector).first.fill(login_email, timeout=5000)
@@ -856,7 +1002,40 @@ class EzDropsApp:
 
                 # 배치 하나(코드 장전 → 등록 → 확인 → 결과)를 전부 처리한 뒤, 브라우저를 닫지
                 # 않고 새 배치(코드)가 들어오길 기다렸다가 같은 창들로 계속 반복한다.
+                # 로그인이 풀렸는지 서버에 실제로 물어본다. 화면에 코드 입력란이 남아 있어도 서버
+                # 세션은 이미 끝났을 수 있어서(오래 방치한 창), DOM만 보고 "준비됨"으로 믿지 않는다.
+                async def session_alive(page):
+                    try:
+                        await page.goto(redeem_url, wait_until="domcontentloaded")
+                        await page.wait_for_selector(selector, timeout=8000)
+                        return True
+                    except Exception:
+                        return False
+
+                async def recheck_sessions(indices):
+                    indices = [i for i in indices if not pages[i].is_closed()]
+                    if not indices:
+                        return
+                    alive = await asyncio.gather(*(session_alive(pages[i]) for i in indices))
+                    expired = [(i, pages[i]) for i, ok in zip(indices, alive) if not ok]
+                    if not expired:
+                        self.log(f"[알림] 로그인 상태 정상 (창 {len(indices)}개 확인).")
+                        return
+                    nums = ", ".join(str(i + 1) for i, _ in expired)
+                    self.log(f"[로그인 풀림] 창 {nums}: 로그인이 풀렸습니다. 해당 창에서 다시 로그인해주세요.")
+                    await setup_pages(expired)
+
+                # 방금 새로 열어 로그인까지 마친 창은 다시 확인하지 않는다.
+                fresh_idx = set(range(len(pages)))
+
                 while True:
+                    # 재사용 배치는 코드를 넣기 전에 로그인 상태부터 확인한다 — 풀린 창을 모르고
+                    # 등록을 눌러 15초 뒤 "장전 실패"로 알게 되는 일을 막는다.
+                    to_check = [i for i in range(len(codes)) if i not in fresh_idx]
+                    if to_check:
+                        await recheck_sessions(to_check)
+                    fresh_idx = set()
+
                     # 각 탭에 코드를 입력하고 대기하는 서브 함수
                     another_code_selector = "button:has-text('다른 코드 등록'), a:has-text('다른 코드 등록')"
 
@@ -968,16 +1147,34 @@ class EzDropsApp:
                                 # 먼저 버튼이 준비됐는지만 확인해두고, 실제 클릭은 순수 JS로 즉시 실행해서
                                 # 탭 간 클릭 타이밍 차이를 최소화한다.
                                 await page.locator(confirm_selector).first.wait_for(state="visible", timeout=60000)
+                                # 문서 첫 번째 '확인' 글자 버튼을 누르면 쿠키 배너 등 다른 버튼이 걸릴 수
+                                # 있어서, 대화상자 안을 먼저 보고, 글자가 정확히 '확인'인 버튼을 우선한다.
+                                # 보이지 않거나 비활성인 버튼은 제외한다.
                                 clicked = await page.evaluate(
                                     """() => {
-                                        const btn = Array.from(document.querySelectorAll('button'))
-                                            .find(b => (b.textContent || '').includes('확인'));
-                                        if (btn) { btn.click(); return true; }
+                                        const norm = t => (t || '').replace(/\\s+/g, ' ').trim();
+                                        const dialogs = Array.from(document.querySelectorAll(
+                                            '[role="dialog"], [aria-modal="true"], dialog, .modal'));
+                                        const scopes = dialogs.length ? dialogs : [document];
+                                        for (const scope of scopes) {
+                                            const btns = Array.from(scope.querySelectorAll('button'))
+                                                .filter(b => !b.disabled && b.getClientRects().length > 0);
+                                            const btn = btns.find(b => norm(b.textContent) === '확인')
+                                                || btns.find(b => norm(b.textContent).includes('확인'));
+                                            if (btn) { btn.click(); return true; }
+                                        }
                                         return false;
                                     }"""
                                 )
                                 if not clicked:
                                     raise Exception("확인 버튼을 JS로 찾지 못함")
+                                # 클릭 뒤에도 같은 버튼이 그대로면 경고만 남긴다(성공 판정은 v1.9.0 방식 유지 —
+                                # 결과 화면에 '확인'이 또 있을 수도 있어 실패로 단정하지 않는다).
+                                try:
+                                    await page.locator(confirm_selector).first.wait_for(
+                                        state="hidden", timeout=10000)
+                                except Exception:
+                                    self.log(f" -> 탭 {idx+1}: 클릭 뒤에도 '확인' 버튼이 보입니다 — 결과 화면인지 직접 확인해주세요.")
                                 return True
                             except Exception as e:
                                 self.log(f" -> 탭 {idx+1}: 확인 버튼 클릭 실패 ({scrub_codes(e, codes)})")
@@ -1026,10 +1223,14 @@ class EzDropsApp:
                         if any(ev.is_set() for ev in close_events):
                             break
                         try:
-                            next_codes = self.next_batch_queue.get_nowait()
-                            break
+                            item = self.next_batch_queue.get_nowait()
                         except queue.Empty:
-                            pass
+                            item = None
+                        if item == CHECK_SESSIONS:
+                            await recheck_sessions(list(range(len(pages))))
+                        elif item is not None:
+                            next_codes = item
+                            break
                         await asyncio.sleep(0.5)
 
                     self.session_active = False
@@ -1041,6 +1242,7 @@ class EzDropsApp:
 
                     codes = next_codes
                     added_pages = await ensure_pages(len(codes))
+                    fresh_idx = {i for i, _ in added_pages}
                     if added_pages:
                         self.log(f"[알림] 추가로 {len(added_pages)}개의 창을 새로 엽니다...")
                         await setup_pages(added_pages)
